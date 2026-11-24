@@ -5,6 +5,8 @@ POST payload: { model, instructions, input, maxOutputTokens, task, responseSchem
 Response path: 'output' -> { verdict: "APPROVE"|"REJECT"|"REVIEW", riskScore, explanation, ruleMatches }
 """
 
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import re
 import json
 import logging
