@@ -137,9 +137,41 @@ def extract_transaction_details(raw_input: Optional[Union[Dict[str, Any], str]])
     return {"sender": str(sender), "receiver": str(receiver), "amount": amount, "tx_type": tx_type}
 
 
+REVIEW_THRESHOLD = 0.0493
+REJECT_THRESHOLD = 0.0957
+
+
+def extract_facts(raw_input: Optional[Union[Dict[str, Any], str]]) -> Dict[str, Any]:
+    """Extracts the optional `facts` dictionary from dict or JSON-string input."""
+    if isinstance(raw_input, dict):
+        facts = raw_input.get("facts")
+        return facts if isinstance(facts, dict) else {}
+    if isinstance(raw_input, str):
+        text = raw_input.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    facts = parsed.get("facts")
+                    return facts if isinstance(facts, dict) else {}
+            except Exception:
+                pass
+    return {}
+
+
+def resolve_verdict(risk_score: float, facts: Dict[str, Any]) -> str:
+    """Applies models_v4 thresholds and hard-fact overrides to produce APPROVE/REVIEW/REJECT."""
+    if facts.get("recipientBlacklisted") is True or risk_score >= REJECT_THRESHOLD:
+        return "REJECT"
+    if facts.get("recentSimSwap") is True or risk_score >= REVIEW_THRESHOLD:
+        return "REVIEW"
+    return "APPROVE"
+
+
 def evaluate_decision(payload: SimulatorInferencePayload) -> Dict[str, Any]:
     global LIVE_NODE
     tx = extract_transaction_details(payload.input)
+    facts = extract_facts(payload.input)
 
     # 1. Use the full Neural GraphSAGE Engine if available
     if LIVE_NODE is not None:
@@ -167,21 +199,22 @@ def evaluate_decision(payload: SimulatorInferencePayload) -> Dict[str, Any]:
                 tx_type=tx["tx_type"]
             )
 
-            raw_verdict = res.get("verdict", "ALLOW")
             risk_score = float(res.get("risk_score", 0.05))
             raw_codes = res.get("reason_codes", [])
             rule_matches = [c.get("code", str(c)) if isinstance(c, dict) else str(c) for c in raw_codes]
+            if facts.get("recipientBlacklisted") is True and "RC_RECIPIENT_BLACKLISTED" not in rule_matches:
+                rule_matches.append("RC_RECIPIENT_BLACKLISTED")
+            if facts.get("recentSimSwap") is True and "RC_RECENT_SIM_SWAP" not in rule_matches:
+                rule_matches.append("RC_RECENT_SIM_SWAP")
 
             # Map to Simulator contract: APPROVE, REJECT, or REVIEW
-            if raw_verdict == "ALLOW":
-                verdict = "APPROVE"
-                explanation = f"WalletGuard AI verified normal behavior (riskScore: {risk_score:.3f}). GraphSAGE embeddings show established pattern."
-            elif raw_verdict in ("STEP-UP AUTH", "REVIEW"):
-                verdict = "REVIEW"
-                explanation = f"Flagged for Step-Up verification (riskScore: {risk_score:.3f}). Rules matched: {', '.join(rule_matches) if rule_matches else 'Elevated transaction deviation'}."
+            verdict = resolve_verdict(risk_score, facts)
+            if verdict == "APPROVE":
+                explanation = f"WalletGuard AI verified normal behavior (riskScore: {risk_score:.4f}). GraphSAGE embeddings show established pattern."
+            elif verdict == "REVIEW":
+                explanation = f"Flagged for Step-Up verification (riskScore: {risk_score:.4f}). Rules matched: {', '.join(rule_matches) if rule_matches else 'Elevated transaction deviation'}."
             else:
-                verdict = "REJECT"
-                explanation = f"High-risk anomaly detected (riskScore: {risk_score:.3f}). Freezing transaction to protect sender balance. Rules: {', '.join(rule_matches)}."
+                explanation = f"High-risk anomaly detected (riskScore: {risk_score:.4f}). Freezing transaction to protect sender balance. Rules: {', '.join(rule_matches)}."
 
             return {
                 "verdict": verdict,
@@ -199,26 +232,34 @@ def evaluate_decision(payload: SimulatorInferencePayload) -> Dict[str, Any]:
     # 2. Fallback heuristic evaluation
     amt = tx["amount"]
     if amt > 3_000_000.0 or "drain" in str(payload.input).lower():
-        return {
-            "verdict": "REJECT",
-            "riskScore": 0.94,
-            "explanation": "Transaction exceeds standard velocity limits or triggers balance drain detection.",
-            "ruleMatches": ["RC_UNCHARACTERISTIC_SWEEP", "RC_COMPOSITE_RISK_THRESHOLD"]
-        }
+        risk_score = 0.94
+        rule_matches = ["RC_UNCHARACTERISTIC_SWEEP", "RC_COMPOSITE_RISK_THRESHOLD"]
     elif amt > 800_000.0:
-        return {
-            "verdict": "REVIEW",
-            "riskScore": 0.62,
-            "explanation": "Large value transfer requires additional 2FA step-up authorization.",
-            "ruleMatches": ["RC_VELOCITY_SPIKE_HIGH"]
-        }
+        risk_score = 0.62
+        rule_matches = ["RC_VELOCITY_SPIKE_HIGH"]
     else:
-        return {
-            "verdict": "APPROVE",
-            "riskScore": 0.08,
-            "explanation": "Low-risk peer-to-peer transaction validated against normal baseline.",
-            "ruleMatches": []
-        }
+        risk_score = 0.02
+        rule_matches = []
+
+    if facts.get("recipientBlacklisted") is True and "RC_RECIPIENT_BLACKLISTED" not in rule_matches:
+        rule_matches.append("RC_RECIPIENT_BLACKLISTED")
+    if facts.get("recentSimSwap") is True and "RC_RECENT_SIM_SWAP" not in rule_matches:
+        rule_matches.append("RC_RECENT_SIM_SWAP")
+
+    verdict = resolve_verdict(risk_score, facts)
+    if verdict == "REJECT":
+        explanation = "Transaction exceeds risk thresholds or triggers recipient blacklist / balance drain detection."
+    elif verdict == "REVIEW":
+        explanation = "Transaction requires additional 2FA step-up authorization."
+    else:
+        explanation = "Low-risk peer-to-peer transaction validated against normal baseline."
+
+    return {
+        "verdict": verdict,
+        "riskScore": risk_score,
+        "explanation": explanation,
+        "ruleMatches": rule_matches
+    }
 
 
 @app.get("/")
